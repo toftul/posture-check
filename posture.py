@@ -4,13 +4,15 @@
 """Posture check: watches you through the webcam and nags via notify-send.
 
 Run: uv run posture.py [--camera N]
-Keys (preview window must be focused): c = recalibrate, p = pause/resume, s = snooze, m = mute sound,
+Keys (preview window must be focused): c = record your postures again, g/b = record the posture of the moment as
+good/bad, p = pause/resume, s = snooze, m = mute sound,
 n = hide notifications, f = flip the picture, q = quit.
 Log intervals still open at stop (bad posture, away, pause) end at the "stop" row.
+The detection logic (landmarks in, the chance of bad posture out) is in detect.py.
 """
 import argparse
+import contextlib
 import csv
-import json
 import math
 import os
 import shutil
@@ -23,14 +25,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from detect import BAD, BAD_EXIT, NAMES, chance, features, held_out, hint_for, judge, outline, train
+
 os.environ.setdefault("GLOG_minloglevel", "2")  # mediapipe logs a warning per frame otherwise
 VERSION = "0.4.0"   # keep in step with CHANGELOG.md (tests/test_posture.py checks it)
 CAMERA = 0
-SLOUCH = 0.85       # head-to-shoulder distance below this fraction of your baseline = slouching
-SLOUCH_EXIT = 0.90  # once slouching, the distance must rise above this to end it (stops flicker at the limit)
-LEAN = 0.06         # head moved this far toward the screen, in frame widths = leaning in
-LEAN_EXIT = 0.04    # once leaning in, the lean must fall below this to end it
-MIN_VISIBLE = 0.3   # the nose and both shoulders must be at least this visible, or nobody is seen
 GRACE = 20          # seconds of bad posture before the first nag
 REPEAT = 120        # seconds between nags while it continues
 AWAY_AFTER = 10     # seconds without a detected person = away
@@ -42,19 +41,21 @@ BREAK_REPEAT = 300  # seconds between break reminders while you keep sitting
 BREAK_AWAY = 60     # seconds away (after AWAY_AFTER) that count as a break
 CAMERA_RETRY = 2    # seconds of failed camera reads before the camera is opened again
 CAMERA_LOST = 30    # seconds of failed camera reads before the app stops
-COUNTDOWN = 5       # calibration: seconds to sit straight before sampling starts
-SAMPLE = 3          # calibration: seconds averaged into the profile
+COUNTDOWN = 5       # calibration: seconds to take a posture before its recording starts
+SAMPLE = 10         # calibration: seconds recorded of each posture
 EVERY = 0.5         # seconds between pose detections
 HISTORY = 1800      # seconds the timeline under the video shows
 MIRROR = True       # show the picture as in a mirror (key f flips it)
-PROFILE = Path.home() / ".config/posture-check/profile.json"
 LOG = Path.home() / ".local/share/posture-check/log.csv"
+SAMPLES = LOG.with_name("samples.csv")  # the recorded postures: the model learns from all of them
 MODEL = Path(__file__).with_name("pose_landmarker_lite.task")
 SOUND_DIR = Path(__file__).with_name("sounds")
 ICON = Path(__file__).with_name("icon") / "posture-check.svg"
 SOUNDS = {"down": "winding_down.wav", "up": "ratchet_up.wav", "nag": "four_clicks.wav"}
-TIPS = {"Slouching": "Lift your chest and pull your shoulders back.",
-        "Leaning in": "Move your head back, so your ears are over your shoulders."}
+# a recording: (what the window asks for, how it counts, seconds to take the posture) for each step, in order
+STEPS = (("Good posture", "good", COUNTDOWN), ("Bad posture", "bad", COUNTDOWN)) * 2  # the calibration
+LABEL_NOW = {"g": (("Recording good", "good", 0),), "b": (("Recording bad", "bad", 0),)}  # keys g and b: you already hold it
+TIP = "Sit up straight, with your ears over your shoulders."
 WIN = "posture-check"
 CAM_W, CAM_H, SIDE_W, BAR_H = 640, 480, 320, 160  # the window: the camera and the log side by side, the controls below both
 FIXED_IN = 30    # an episode that ends this many seconds after its first nag counts as FIXED
@@ -62,73 +63,10 @@ CRT = True       # scanlines and a vignette on the picture
 # BGR. The palette of the enkr1 design: #0a0a0a, #d0d0d0, #20c060, #ffd020, #ff2020. DIM is lighter than there, for contrast.
 BG, FG, DIM, EDGE, FRAME = (10, 10, 10), (208, 208, 208), (128, 128, 128), (64, 64, 64), (26, 26, 26)
 GREEN, RED, YELLOW, WHITE, GREY = (96, 192, 32), (32, 32, 255), (32, 208, 255), (235, 235, 235), (144, 144, 144)
-LABELS = {"Slouching": "SLOUCH", "Leaning in": "LEAN IN"}  # how the log shows a problem
 # key, label, width of the control buttons. A click on a button works like its key.
-BUTTONS = (("c", "CALIBRATE", 122), ("p", "PAUSE", 100), ("s", "SNOOZE", 94), ("m", "SOUND", 86), ("n", "NOTIFY", 94),
+BUTTONS = (("c", "CALIBRATE", 122), ("g", "GOOD", 76), ("b", "BAD", 64), ("p", "PAUSE", 100), ("s", "SNOOZE", 94), ("m", "SOUND", 86), ("n", "NOTIFY", 94),
            ("f", "FLIP", 72), ("q", "QUIT", 72))
-KEY = {"nose": 0, "left shoulder": 11, "right shoulder": 12}  # the landmarks the numbers come from
 T_AWAY, T_OK, T_DRIFT, T_NAG = 1, 2, 3, 4  # what the timeline records, from the least to the most serious
-
-
-def seen(p):
-    """True if MediaPipe is sure about this landmark. Points off the frame or hidden get a low visibility."""
-    v = getattr(p, "visibility", None)
-    return v is None or v >= MIN_VISIBLE
-
-
-def measure(lm, w, h):
-    """Landmarks (.x/.y in 0-1) to three numbers; None if the nose or a shoulder is not seen or the shoulders collapse."""
-    if not all(seen(lm[i]) for i in KEY.values()):
-        return None
-    px = [(p.x * w, p.y * h) for p in lm]
-    hx, hy = (sum(c) / 11 for c in zip(*px[:11]))  # face points averaged: a steadier head centre
-    span = math.dist(px[11], px[12])
-    if span < 20:
-        return None
-    return {
-        "head_to_shoulder": ((px[11][1] + px[12][1]) / 2 - hy) / span,
-        "head_x": hx / w,
-        "facing": -1 if px[0][0] < (px[7][0] + px[8][0]) / 2 else 1,  # which way the nose points
-    }
-
-
-def typical(samples):
-    """Median of each number over several measurements."""
-    m = {k: statistics.median(s[k] for s in samples) for k in samples[0]}
-    m["facing"] = -1 if m["facing"] < 0 else 1  # the median of +-1 can be 0
-    return m
-
-
-def scores(p, m):
-    """(head-to-shoulder as a fraction of baseline, head shift toward the screen in frame widths)."""
-    return m["head_to_shoulder"] / p["head_to_shoulder"], p["facing"] * (m["head_x"] - p["head_x"])
-
-
-def slouching(ratio, prev=None):
-    """prev is the problem a moment ago: slouching ends only past SLOUCH_EXIT (hysteresis)."""
-    return ratio < (SLOUCH_EXIT if prev == "Slouching" else SLOUCH)
-
-
-def leaning(lean, prev=None):
-    return lean > (LEAN_EXIT if prev == "Leaning in" else LEAN)
-
-
-def judge(p, m, prev=None):
-    """The problem now, or None. prev is the problem a moment ago."""
-    ratio, lean = scores(p, m)
-    if slouching(ratio, prev):
-        return "Slouching"
-    if leaning(lean, prev):
-        return "Leaning in"
-    return None
-
-
-def hint_for(lm):
-    """What to tell you when the frame cannot be measured: a short text, or None."""
-    if lm is None:
-        return "No person in view"
-    names = [name for name, i in KEY.items() if not seen(lm[i])]
-    return f"Not seen: {', '.join(names)}" if names else None
 
 
 def due(bad_since, last_nag, now):
@@ -148,7 +86,7 @@ def fmt_span(seconds):
 
 
 def nag_text(problem, seconds):
-    return f"{problem} for {fmt_span(seconds)}. {TIPS.get(problem, 'Sit up straight.')}"
+    return f"{problem} for {fmt_span(seconds)}. {TIP}"
 
 
 class Cues:
@@ -296,7 +234,7 @@ def log_entries(rows, now=None):
             items.append((since, label, seconds, None))
         elif seconds >= GRACE:
             episodes.append((since, seconds))
-            items.append((since, LABELS.get(label, label.upper()), seconds, outcome(seconds)))
+            items.append((since, label.upper(), seconds, outcome(seconds)))
 
     for t, event, detail in rows:
         if event == "start":
@@ -316,7 +254,9 @@ def log_entries(rows, now=None):
         elif event in ("pause", "snooze"):
             open_["pause"] = (t, event.upper())
         elif event == "calibrate":
-            items.append((t, "CALIBRATED", None, None))
+            items.append((t, f"CALIBRATED {detail}".strip(), None, None))  # detail: the held-out accuracy
+        elif event == "label":
+            items.append((t, f"LABEL {detail}".upper(), None, None))  # detail: good or bad, and the held-out accuracy
         elif event == "break":
             items.append((t, "BREAK", float(detail) if detail.isdigit() else None, None))
     for kind in ("away", "pause"):  # still going on
@@ -354,6 +294,8 @@ def button_style(key, label, mode, off):
     """(label, kind) of a button. kind: plain, active, on, off or disabled. mode: run, calibrate, pause or snooze."""
     if key == "c":
         return label, "active" if mode == "calibrate" else "plain"
+    if key in ("g", "b"):
+        return label, "disabled" if mode == "calibrate" else "plain"
     if key == "p":
         return ("RESUME", "active") if mode in ("pause", "snooze") else (label, "disabled" if mode == "calibrate" else "plain")
     if key == "s":
@@ -371,12 +313,42 @@ def set_problem(old, new):
     return new
 
 
-def load_profile():
+def save_samples(samples, path=None):
+    """Add one recording to the samples file. samples: (step, label, numbers). A row: session, step, label, numbers."""
+    path = path or SAMPLES
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new, session = not path.exists(), datetime.now().isoformat(timespec="seconds")
+    with path.open("a", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["session", "step", "label", *NAMES])
+        w.writerows([session, step, label, *x] for step, label, x in samples)
+
+
+def load_samples(path=None):
+    """(groups, X, y) from the samples file: group = session/step, X = numbers, y = True for bad posture.
+    A row that does not parse, or has another count of numbers (from an older version), is skipped."""
+    groups, X, y = [], [], []
     try:
-        p = json.loads(PROFILE.read_text())
-        return p if {"head_to_shoulder", "head_x", "facing"} <= p.keys() else None
-    except (OSError, ValueError, AttributeError):  # missing, unreadable or not a profile: calibrate again
-        return None
+        with open(path or SAMPLES, newline="") as f:
+            for r in csv.reader(f):
+                try:
+                    x = [float(v) for v in r[3:]]
+                except ValueError:
+                    continue  # the header, or a broken row
+                if len(x) == len(NAMES) and r[2] in ("good", "bad") and all(map(math.isfinite, x)):
+                    groups.append(f"{r[0]}/{r[1]}")
+                    X.append(x)
+                    y.append(r[2] == "bad")
+    except OSError:
+        pass
+    return groups, X, y
+
+
+def fit():
+    """The model from all recorded samples, or None without both good and bad ones: then the app calibrates."""
+    _, X, y = load_samples()
+    return train(X, y) if len(set(y)) == 2 else None
 
 
 def notify(title, body):
@@ -404,7 +376,7 @@ class View:
     mode: str = "run"       # run, calibrate, pause or snooze
     lm: object = None       # landmarks, or None
     level: str = None       # "drift" or "nag": the colour of the frame around the picture
-    stats: tuple = None     # (head height as a fraction of baseline, lean) or None
+    stats: float = None     # the chance of bad posture, or None
     problem: str = None
     off: tuple = ()         # names of the features that are switched off
     sitting: float = None   # seconds
@@ -420,9 +392,6 @@ class View:
     clock: str = ""         # the time shown on the picture
 
 
-# (lo, hi, baseline, a, b, low_is_bad) for gauge(): the bar runs from lo to hi, the band between a and b keeps the old state
-HEIGHT_SCALE = (0.6, 1.2, 1.0, SLOUCH, SLOUCH_EXIT, True)
-LEAN_SCALE = (-0.10, 0.15, 0.0, LEAN_EXIT, LEAN, False)
 FONT = 0  # the value of cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -482,32 +451,29 @@ _crt = None
 def figure(img, lm, color, mirror):
     """A line for the shoulders and one dot for the head, as the numbers see you. A dashed line joins them."""
     import cv2
-    if not all(seen(lm[i]) for i in KEY.values()):
+    points = outline(lm)  # the points features() needs to see
+    if points is None:
         return
 
     def point(x, y):  # the picture is the top left part of the window
         return round((1 - x if mirror else x) * CAM_W), round(y * CAM_H)
 
-    left, right = point(lm[11].x, lm[11].y), point(lm[12].x, lm[12].y)
-    head = point(*(sum(c) / 11 for c in zip(*[(q.x, q.y) for q in lm[:11]])))  # the same head centre as measure()
+    head, left, right = (point(*p) for p in points)
     dashed(img, head, ((left[0] + right[0]) // 2, (left[1] + right[1]) // 2), GREY)
     cv2.line(img, left, right, color, 3, cv2.LINE_AA)
     cv2.circle(img, head, 8, color, -1, cv2.LINE_AA)
 
 
-def gauge(img, x, y, w, value, scale):
-    """A bar for one number: the bad zone, the band where the old state stays, the good zone.
-    A thin line marks your baseline and a white mark the value."""
+def gauge(img, x, y, w, value):
+    """A bar for the chance of bad posture, 0-1: the good zone, the band where the old state stays (BAD_EXIT to BAD),
+    the bad zone. A white mark shows the value."""
     import cv2
-    lo, hi, base, a, b, low_is_bad = scale
 
     def px(v):
-        return x + round((min(max(v, lo), hi) - lo) / (hi - lo) * w)
+        return x + round(min(max(v, 0), 1) * w)
 
-    left, right = (RED, GREEN) if low_is_bad else (GREEN, RED)
-    for z0, z1, col in ((lo, a, left), (a, b, YELLOW), (b, hi, right)):
+    for z0, z1, col in ((0, BAD_EXIT, GREEN), (BAD_EXIT, BAD, YELLOW), (BAD, 1, RED)):
         cv2.rectangle(img, (px(z0), y), (px(z1), y + 14), dim(col), -1)
-    cv2.line(img, (px(base), y), (px(base), y + 14), GREY, 1)
     if value is not None:
         cv2.line(img, (px(value), y - 4), (px(value), y + 18), WHITE, 3)
 
@@ -532,7 +498,7 @@ def camera(img, v, frame):
     edge = {"drift": (YELLOW, 2), "nag": (RED, 6)}.get(v.level) or {"run": (GREEN, 2), "calibrate": (YELLOW, 2)}.get(v.mode, (EDGE, 2))
     for x0, y0, x1, y1 in ((0, 0, CAM_W, edge[1]), (0, CAM_H - edge[1], CAM_W, CAM_H), (0, 0, edge[1], CAM_H), (CAM_W - edge[1], 0, CAM_W, CAM_H)):
         cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), edge[0], -1)  # the frame, inside the picture
-    badge, col = {"run": ("LIVE", RED), "calibrate": ("CALIBRATING", YELLOW), "pause": ("PAUSED", GREY), "snooze": ("SNOOZED", GREY)}[v.mode]
+    badge, col = {"run": ("LIVE", RED), "calibrate": ("RECORDING", YELLOW), "pause": ("PAUSED", GREY), "snooze": ("SNOOZED", GREY)}[v.mode]
     cv2.circle(img, (22, 24), 5, col, -1, cv2.LINE_AA)
     put(img, badge, 36, 29, 0.5, BG, 4, track=2)  # a dark outline, then the letters
     put(img, badge, 36, 29, 0.5, col, 1, track=2)
@@ -555,7 +521,7 @@ def side(img, v):
         put(img, label, x, 58 + 22 * i, 0.4, DIM, track=1)
         put(img, value, x + w, 58 + 22 * i, 0.45, FG, align="r")
     heading(img, "LOG", x, 170, w)
-    shown = ([(None, LABELS.get(v.live[0], v.live[0].upper()), v.live[1], None)] if v.live else []) + list(v.items)
+    shown = ([(None, v.live[0].upper(), v.live[1], None)] if v.live else []) + list(v.items)
     if not shown:
         put(img, "- no events yet -", x, 204, 0.42, DIM)
     for i, (when, label, seconds, result) in enumerate(shown[:(CAM_H - 190) // 24]):
@@ -570,19 +536,16 @@ def side(img, v):
 
 
 def bar(img, v):
-    """Region C: the status, the bars of the two numbers, the buttons and the timeline."""
+    """Region C: the status, the bar of the chance of bad posture, the buttons and the timeline."""
     import cv2
     import numpy as np
     y0 = CAM_H
     cv2.line(img, (0, y0), (CAM_W + SIDE_W, y0), EDGE, 1)
     put(img, v.status.upper(), 16, y0 + 42, 0.9, v.color, 2, track=1)
-    ratio, lean = v.stats or (None, None)
-    for x, name, value, fmt, bad, scale in (
-            (336, "HEAD HEIGHT", ratio, ".2f", ratio is not None and slouching(ratio, v.problem), HEIGHT_SCALE),
-            (654, "LEAN IN", lean, "+.2f", lean is not None and leaning(lean, v.problem), LEAN_SCALE)):
-        put(img, name, x, y0 + 22, 0.4, DIM, track=2)
-        put(img, "--" if value is None else format(value, fmt), x + 290, y0 + 22, 0.5, RED if bad else FG, align="r")
-        gauge(img, x, y0 + 30, 290, value, scale)
+    p = v.stats
+    put(img, "BAD POSTURE", 336, y0 + 22, 0.4, DIM, track=2)
+    put(img, "--" if p is None else f"{p:.2f}", 944, y0 + 22, 0.5, RED if p is not None and judge(p, v.problem) else FG, align="r")
+    gauge(img, 336, y0 + 30, 608, p)
 
     for key, label, x0, y1, x1, y2 in button_rects():
         label, kind = button_style(key, label, v.mode, v.off)
@@ -593,10 +556,10 @@ def bar(img, v):
         if kind == "off":
             cv2.line(img, (x0 + 8, y1 + 15), (x0 + 8 + 9 * len(label), y1 + 15), DIM, 1)
     if v.sitting is not None:
-        put(img, f"SITTING {fmt_span(v.sitting).upper()}", CAM_W + SIDE_W - 16, y0 + 82, 0.42, DIM, track=1, align="r")
+        put(img, f"SITTING {fmt_span(v.sitting).upper()}", CAM_W + SIDE_W - 16, y0 + 112, 0.42, DIM, track=1, align="r")
 
     if v.progress is not None:
-        put(img, "HOLD STILL", 16, y0 + 112, 0.4, DIM, track=2)
+        put(img, "HOLD THE POSTURE", 16, y0 + 112, 0.4, DIM, track=2)
         cv2.rectangle(img, (16, y0 + 120), (944, y0 + 146), FRAME, -1)
         cv2.rectangle(img, (16, y0 + 120), (16 + round(928 * v.progress), y0 + 146), YELLOW, -1)
     elif v.row:
@@ -619,7 +582,7 @@ def panels(v):
     import numpy as np
     global _panels
     key = (v.status, v.color, v.mode, v.problem, tuple(v.off), v.aligned, v.progress, v.today, tuple(v.items),
-           None if v.stats is None else (round(v.stats[0], 3), round(v.stats[1], 3)),
+           None if v.stats is None else round(v.stats, 3),
            None if v.sitting is None else int(v.sitting), None if v.live is None else (v.live[0], int(v.live[1])),
            None if v.row is None else tuple(v.row))
     if _panels[0] != key:
@@ -673,10 +636,15 @@ def main(camera=CAMERA):
 
     cv2.setMouseCallback(WIN, on_mouse)
     signal.signal(signal.SIGTERM, signal.default_int_handler)  # a logout must still write the "stop" row
+    with contextlib.suppress(OSError):  # the process name, so that "pkill -x posture-check" finds the app and nothing else
+        Path("/proc/self/comm").write_text("posture-check")
+    for sig, key in ((signal.SIGUSR1, "g"), (signal.SIGUSR2, "b")):  # a desktop shortcut works like the key
+        signal.signal(sig, lambda *_, key=key: clicks.append(ord(key)))
 
-    profile = load_profile()
+    model = fit()
     t0 = time.monotonic()
-    calib = t0 if profile is None else None  # start time of a running calibration
+    calib = t0 if model is None else None  # start time of the running step of a recording
+    script, step = STEPS, 0  # the running recording, and the index of its running step
     samples, recent = [], deque(maxlen=5)
     paused = away = muted = hushed = False  # muted: no sound. hushed: no notifications
     resume_at = None  # when a snooze ends
@@ -719,23 +687,33 @@ def main(camera=CAMERA):
                     mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)),
                     int(now * 1000))
                 lm = res.pose_landmarks[0] if res.pose_landmarks else None
-                m = measure(lm, w, h) if lm else None
+                m = features(lm, res.pose_world_landmarks[0], w, h) if lm else None
                 hint = None if m else hint_for(lm)
                 if m:
                     last_seen = now
                 if calib is not None:
-                    if m and now - calib >= COUNTDOWN:
-                        samples.append(m)
-                    if now - calib >= COUNTDOWN + SAMPLE:
-                        if len(samples) >= 3:
-                            profile = {**typical(samples), "created": datetime.now().isoformat(timespec="seconds")}
-                            PROFILE.parent.mkdir(parents=True, exist_ok=True)
-                            PROFILE.write_text(json.dumps(profile, indent=2))
-                            log("calibrate")
-                            calib, last_seen = None, now
-                            recent.clear()
+                    _, label, wait = script[step]
+                    if m and now - calib >= wait:
+                        samples.append((step, label, m))
+                    if now - calib >= wait + SAMPLE:
+                        if sum(s == step for s, _, _ in samples) >= 3:
+                            step += 1
                         else:
-                            calib, samples = now, []  # nobody seen: start over
+                            samples = [r for r in samples if r[0] != step]  # nobody seen: this step again
+                        calib = now
+                    if step == len(script):
+                        save_samples(samples)
+                        groups, X, y = load_samples()
+                        if len(set(y)) == 2:  # else the file was deleted while the app runs: keep the old model
+                            model = train(X, y)
+                        right = held_out(X, y, groups)  # shortcut: trains once per recorded step, slow after hundreds of them
+                        right = "" if right is None else f"{right:.0%}"
+                        if script is STEPS:
+                            log("calibrate", right)
+                        else:
+                            log("label", f"{label} {right}".strip())
+                        calib, last_seen = None, now
+                        recent.clear()
                 elif m is None:
                     if not away and now - last_seen >= AWAY_AFTER:
                         away = True
@@ -747,12 +725,10 @@ def main(camera=CAMERA):
                     if away:
                         away = False
                         log("back")
-                    recent.append(m)
+                    recent.append(float(chance(model, m)))
                     if len(recent) >= 3:  # a median of one or two fresh samples is too noisy to judge
-                        smooth = typical(recent)
-                        ratio, lean = scores(profile, smooth)
-                        stats = (ratio, lean)
-                        new = judge(profile, smooth, problem)
+                        stats = statistics.median(recent)
+                        new = judge(stats, problem)
                         if new != problem:
                             problem = set_problem(problem, new)
                             bad_since, last_nag = now, None
@@ -777,8 +753,10 @@ def main(camera=CAMERA):
             level = ("nag" if last_nag is not None else "drift") if problem else None  # the border of the video
             state = big = progress = None  # state: what the timeline records
             if calib is not None:
-                left = COUNTDOWN - (now - calib)
-                status, color = (f"Sit straight: {math.ceil(left)}" if left > 0 else "Calibrating..."), YELLOW
+                text, _, wait = script[step]
+                left = wait - (now - calib)
+                text = f"{text} {step + 1}/{len(script)}" if len(script) > 1 else text
+                status, color = (f"{text}: {math.ceil(left)}" if left > 0 else text), YELLOW
                 big, progress = (str(math.ceil(left)), None) if left > 0 else (None, min(1.0, -left / SAMPLE))
             elif resume_at is not None:
                 left = max(0, math.ceil(resume_at - now))
@@ -820,8 +798,8 @@ def main(camera=CAMERA):
                 hushed = not hushed
             if key == ord("f"):
                 mirror = not mirror
-            if key == ord("c"):
-                calib, samples = now, []
+            if key == ord("c") or (chr(key) in LABEL_NOW and calib is None):
+                calib, script, step, samples = now, STEPS if key == ord("c") else LABEL_NOW[chr(key)], 0, []
                 problem = set_problem(problem, None)
                 recent.clear()
                 cues.reset()

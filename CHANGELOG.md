@@ -18,6 +18,12 @@ For each change, add a line under `[Unreleased]`. To make a release, rename that
 - Calibration shows a large countdown number and a progress bar for the sampling.
 - A badge, a clock and a scanline look on the picture. Set `CRT = False` in `posture.py` to remove the scanlines.
 - Key `f` flips the picture.
+- A model that you train yourself decides if your posture is bad. It replaces the fixed limits for head height and lean. The model is a logistic regression on 109 numbers from the landmarks. The numbers include the 3D positions and the head in a frame fixed to the trunk, after slouch_tracker.
+- The calibration records four postures: good, bad, good, bad. Each recording adds to `~/.local/share/posture-check/samples.csv`. At start the app trains the model from this file.
+- Keys `g` and `b` record the posture that you have now as good or bad, for 10 seconds. Then the app trains the model again. Use them when the app is wrong. The log shows a `label` row.
+- Buttons GOOD and BAD for the keys `g` and `b`.
+- The signals `SIGUSR1` and `SIGUSR2` work like `g` and `b`. The app names its process `posture-check`. A desktop shortcut can then run `pkill -USR1 -x posture-check`. The README shows how.
+- After a calibration, the log shows the share of samples that the model got right without seeing them, for example "CALIBRATED 95%".
 - The README shows the app logo.
 
 ### Changed
@@ -29,6 +35,17 @@ For each change, add a line under `[Unreleased]`. To make a release, rename that
 - A second press of `s` ends the snooze.
 - The bars replace the text "warn below 0.85" and "warn above 0.06".
 - The colors follow the enkr1 design.
+- The detection logic is in its own module, `detect.py`. `tests/test_detect.py` checks it. It needs numpy.
+- One bar shows the chance of bad posture. Before, two bars showed head height and lean.
+- The only problem is "Bad posture", with one tip. Before, the problems were "Slouching" and "Leaning in".
+- The calibration takes 1 minute. Before, it took 8 seconds.
+- The badge says RECORDING during a calibration. Before, it said CALIBRATING.
+- The time you sat is on the line above the timeline. Before, it was next to the buttons.
+
+### Removed
+
+- The limits `SLOUCH`, `SLOUCH_EXIT`, `LEAN` and `LEAN_EXIT`. `BAD` and `BAD_EXIT` are the limits for the chance of bad posture.
+- `~/.config/posture-check/profile.json`. The app does not read it any more. You can delete it.
 
 ## [0.4.0] - 2026-11-25
 

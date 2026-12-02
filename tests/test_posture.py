@@ -1,5 +1,5 @@
-"""Checks for the posture logic. Run from anywhere: python3 tests/test_posture.py (needs no install)."""
-import random
+"""Checks for the app: timing, sounds, log and window. Run from anywhere: python3 tests/test_posture.py (needs no install).
+tests/test_detect.py checks the detection logic."""
 import re
 import sys
 import tempfile
@@ -10,110 +10,54 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import posture
 from posture import (BAR_H, BREAK_AFTER, BREAK_AWAY, BREAK_REPEAT, BUTTONS, CAM_H, CAM_W, CAMERA_RETRY, CRT, DIM, DOWN_DELAY,
-                     EDGE, FIXED_IN, GRACE, GREEN, LEAN, LEAN_EXIT, MIN_VISIBLE, REPEAT, RED, SIDE_W, SLOUCH, SLOUCH_EXIT,
-                     T_AWAY, T_DRIFT, T_NAG, T_OK, UP_DELAY, VERSION, YELLOW, BG, Breaks, Camera, Cues, Timeline, View,
-                     aligned, button_at, button_rects, button_style, draw, due, fmt_span, hint_for, judge, leaning,
-                     load_today, log_entries, measure, nag_text, outcome, slouching, typical)
-
-P = namedtuple("P", "x y")
-base = {"head_to_shoulder": 0.5, "head_x": 0.5, "facing": -1}  # facing left: the screen is on the left
-
-
-def at(h=0.5, x=0.5):
-    return {"head_to_shoulder": h, "head_x": x, "facing": -1}
-
-
-assert judge(base, at()) is None
-assert judge(base, at(h=0.5 * SLOUCH + 0.01)) is None
-assert judge(base, at(h=0.5 * SLOUCH - 0.01)) == "Slouching"
-assert judge(base, at(x=0.5 - LEAN - 0.01)) == "Leaning in"  # moved left = toward the screen
-assert judge(base, at(x=0.5 - LEAN + 0.01)) is None
-assert judge(base, at(x=0.8)) is None  # leaning back is not flagged
+                     EDGE, FIXED_IN, GRACE, GREEN, REPEAT, RED, SIDE_W, T_AWAY, T_DRIFT, T_NAG, T_OK, UP_DELAY, VERSION,
+                     YELLOW, BG, Breaks, Camera, Cues, Timeline, View, aligned, button_at, button_rects, button_style, draw,
+                     due, fmt_span, load_today, log_entries, nag_text, outcome)
 
 assert not due(0, None, GRACE - 1)
 assert due(0, None, GRACE)
 assert not due(0, GRACE, GRACE + REPEAT - 1)
 assert due(0, GRACE, GRACE + REPEAT)
 
-# measure(): 100x100 frame, face points at (50, 20), shoulders at (40, 60) and (60, 60), span 20
-lm = [P(0.5, 0.2)] * 11 + [P(0.4, 0.6), P(0.6, 0.6)]
-m = measure(lm, 100, 100)
-assert m["head_to_shoulder"] == 2.0 and m["head_x"] == 0.5
-assert measure([P(0.5, 0.2)] * 11 + [P(0.5, 0.6)] * 2, 100, 100) is None  # shoulders on top of each other
-assert measure([P(0.3, 0.2)] + [P(0.5, 0.2)] * 10 + [P(0.4, 0.6), P(0.6, 0.6)], 100, 100)["facing"] == -1  # nose left of ears
+V = namedtuple("V", "x y visibility")
 
-assert typical([at(h=0.4), at(h=0.5), at(h=0.9)])["head_to_shoulder"] == 0.5  # median ignores the outlier
-assert typical([{"facing": 1}, {"facing": -1}])["facing"] == 1  # a tie must not give 0
+
+def seen_lm(nose=1.0):
+    """33 landmarks: the face at (0.5, 0.2), the shoulders at (0.4, 0.6) and (0.6, 0.6)."""
+    pts = [V(0.5, 0.2, 1.0)] * 33
+    pts[0], pts[11], pts[12] = V(0.5, 0.2, nose), V(0.4, 0.6, 1.0), V(0.6, 0.6, 1.0)
+    return pts
+
+
 # Cues: a sound plays only after the new state has lasted DOWN_DELAY (bad) or UP_DELAY (good) seconds
 c = Cues()
 assert c.update(None, 100) is None  # good at the start: silent
-assert c.update("Slouching", 101) is None  # turns bad
-assert c.update("Slouching", 101 + DOWN_DELAY - 0.1) is None
-assert c.update("Slouching", 101 + DOWN_DELAY) == "down"
-assert c.update("Slouching", 130) is None  # only once
-assert c.update("Leaning in", 131) is None  # another kind of bad: no new sound
+assert c.update("Bad posture", 101) is None  # turns bad
+assert c.update("Bad posture", 101 + DOWN_DELAY - 0.1) is None
+assert c.update("Bad posture", 101 + DOWN_DELAY) == "down"
+assert c.update("Bad posture", 130) is None  # only once
+assert c.update("Bad posture", 131) is None  # another kind of bad: no new sound
 assert c.update(None, 140) is None  # turns good
-assert c.update("Leaning in", 141) is None  # a flicker back to bad: no "up" ...
-assert c.update("Leaning in", 150) is None  # ... and no second "down"
+assert c.update("Bad posture", 141) is None  # a flicker back to bad: no "up" ...
+assert c.update("Bad posture", 150) is None  # ... and no second "down"
 assert c.update(None, 160) is None
 assert c.update(None, 160 + UP_DELAY - 0.1) is None
 assert c.update(None, 160 + UP_DELAY) == "up"
 assert c.update(None, 200) is None  # only once
 c = Cues()  # a dip shorter than DOWN_DELAY makes no sound at all, not even "up"
-c.update("Slouching", 0)
+c.update("Bad posture", 0)
 c.update(None, 1)
 assert c.update(None, 10) is None
 c = Cues()  # reset forgets that "down" played
-c.update("Slouching", 0)
-assert c.update("Slouching", DOWN_DELAY) == "down"
+c.update("Bad posture", 0)
+assert c.update("Bad posture", DOWN_DELAY) == "down"
 c.reset()
 assert c.update(None, 50) is None and c.update(None, 60) is None
 
-# measure(): a landmark that MediaPipe is not sure about means nobody is seen
-V = namedtuple("V", "x y visibility")
-
-
-def seen_lm(nose=1.0, left=1.0, right=1.0, ears=1.0):
-    pts = [V(0.5, 0.2, 1.0)] * 33
-    pts[0], pts[7], pts[8], pts[11], pts[12] = V(0.5, 0.2, nose), V(0.45, 0.2, ears), V(0.55, 0.2, ears), V(0.4, 0.6, left), V(0.6, 0.6, right)
-    return pts
-
-
-assert measure(seen_lm(), 100, 100) is not None
-assert measure(seen_lm(nose=MIN_VISIBLE - 0.01), 100, 100) is None
-assert measure(seen_lm(left=MIN_VISIBLE - 0.01), 100, 100) is None  # a shoulder off the frame
-assert measure(seen_lm(right=MIN_VISIBLE - 0.01), 100, 100) is None
-assert measure(seen_lm(ears=0.0), 100, 100) is not None  # at 45 degrees one ear is always hidden: not needed
-
-# judge(): hysteresis. A problem ends only past its EXIT limit, so a number that hovers at the limit does not flicker
-mid_slouch, mid_lean = (SLOUCH + SLOUCH_EXIT) / 2, (LEAN + LEAN_EXIT) / 2
-assert judge(base, at(h=0.5 * mid_slouch)) is None  # in the band, but not slouching before
-assert judge(base, at(h=0.5 * mid_slouch), "Slouching") == "Slouching"  # in the band, was slouching: still is
-assert judge(base, at(h=0.5 * (SLOUCH_EXIT + 0.01)), "Slouching") is None  # clearly recovered
-assert judge(base, at(h=0.5 * mid_slouch), "Leaning in") is None  # another problem's memory does not count
-assert judge(base, at(x=0.5 - mid_lean)) is None
-assert judge(base, at(x=0.5 - mid_lean), "Leaning in") == "Leaning in"
-assert judge(base, at(x=0.5 - LEAN_EXIT + 0.01), "Leaning in") is None
-assert judge(base, at(h=0.5 * (SLOUCH_EXIT + 0.01), x=0.5 - LEAN - 0.01), "Slouching") == "Leaning in"  # swaps to the other one
-assert LEAN_EXIT < LEAN and SLOUCH < SLOUCH_EXIT < 1
-
-
-def flips(use_memory):
-    """How often the problem starts or ends for a number that hovers around the limit."""
-    rng, problem, count = random.Random(1), None, 0
-    for _ in range(500):
-        new = judge(base, at(h=0.5 * rng.uniform(SLOUCH - 0.03, SLOUCH + 0.03)), problem if use_memory else None)
-        count += new != problem
-        problem = new
-    return count
-
-
-assert flips(False) > 100 and flips(True) < 5  # without hysteresis the problem flickers; with it, it flips once
-
 # fmt_span, nag_text
 assert [fmt_span(s) for s in (0, 40, 59.6, 60, 125, 3570, 3900)] == ["0 s", "40 s", "1 min", "1 min", "2 min", "1 h 00 min", "1 h 05 min"]
-assert nag_text("Slouching", 20).startswith("Slouching for 20 s. ")
-assert nag_text("Leaning in", 120).startswith("Leaning in for 2 min. ") and nag_text("Unknown", 5).endswith("Sit up straight.")
+assert nag_text("Bad posture", 20) == f"Bad posture for 20 s. {posture.TIP}"
+assert nag_text("Bad posture", 120).startswith("Bad posture for 2 min. ")
 
 # Breaks: a reminder after BREAK_AFTER of sitting, then every BREAK_REPEAT
 b = Breaks(0)
@@ -165,18 +109,6 @@ assert cam.read(0) is None and cam.lost_for(1) == 1
 assert cam.read(CAMERA_RETRY - 1) is None and len(made) == 1  # too early to open it again
 assert cam.read(CAMERA_RETRY) is None and len(made) == 2 and made[0].released
 assert cam.read(CAMERA_RETRY + 1) == "frame" and cam.lost_for(CAMERA_RETRY + 9) == 0
-# slouching() and leaning() are what judge() and the window use, so both always agree
-assert slouching(SLOUCH - 0.01) and not slouching(SLOUCH + 0.01)
-assert not slouching(mid_slouch) and slouching(mid_slouch, "Slouching") and not slouching(mid_slouch, "Leaning in")
-assert leaning(LEAN + 0.01) and not leaning(mid_lean) and leaning(mid_lean, "Leaning in")
-
-# hint_for(): why a frame could not be measured
-assert hint_for(None) == "No person in view"
-assert hint_for(seen_lm()) is None
-assert hint_for(seen_lm(nose=0.0)) == "Not seen: nose"
-assert hint_for(seen_lm(left=0.0, right=0.0)) == "Not seen: left shoulder, right shoulder"
-assert hint_for(seen_lm(ears=0.0)) is None  # an ear is not needed
-
 # Timeline: bins of 10 s. A bin keeps the most serious state in it. Old bins fall out.
 tl = Timeline(span=100, width=10)
 assert tl.row(5) == [0] * 10
@@ -210,28 +142,31 @@ def tm(minute, second=0):
 
 
 items, stats = log_entries([
-    (tm(0), "start", ""), (tm(0, 8), "calibrate", ""),
-    (tm(1), "bad_start", "Slouching"), (tm(1, 20), "nag", "Slouching"), (tm(1, 40), "bad_end", "Slouching"),       # 40 s: FIXED
-    (tm(5), "bad_start", "Slouching"), (tm(5, 19), "bad_end", "Slouching"),                                       # a dip: not shown
-    (tm(10), "bad_start", "Slouching"), (tm(13, 10), "bad_end", "Slouching"),                                     # 190 s: IGNORED
-    (tm(20), "bad_start", "Leaning in"), (tm(21, 15), "bad_end", "Leaning in"),                                   # 75 s: SLOW
+    (tm(0), "start", ""), (tm(0, 8), "calibrate", "94%"), (tm(0, 30), "label", "good 96%"),
+    (tm(1), "bad_start", "Bad posture"), (tm(1, 20), "nag", "Bad posture"), (tm(1, 40), "bad_end", "Bad posture"),       # 40 s: FIXED
+    (tm(5), "bad_start", "Bad posture"), (tm(5, 19), "bad_end", "Bad posture"),                                       # a dip: not shown
+    (tm(10), "bad_start", "Bad posture"), (tm(13, 10), "bad_end", "Bad posture"),                                     # 190 s: IGNORED
+    (tm(20), "bad_start", "Bad posture"), (tm(21, 15), "bad_end", "Bad posture"),                                   # 75 s: SLOW
     (tm(30), "break", "1800"), (tm(31), "away", ""), (tm(39), "back", ""),
     (tm(40), "snooze", "300"), (tm(45), "resume", ""), (tm(50), "pause", ""),                                     # pause: still going on
-    (tm(55), "bad_start", "Slouching"), (tm(55, 20), "nag", "Slouching")], tm(58))                                # an episode in progress
+    (tm(55), "bad_start", "Bad posture"), (tm(55, 20), "nag", "Bad posture")], tm(58))                                # an episode in progress
 assert [(label, seconds, result) for _, label, seconds, result in items] == [
-    ("PAUSE", 480, None), ("SNOOZE", 300, None), ("AWAY", 480, None), ("BREAK", 1800, None), ("LEAN IN", 75, "SLOW"),
-    ("SLOUCH", 190, "IGNORED"), ("SLOUCH", 40, "FIXED"), ("CALIBRATED", None, None), ("START", None, None)]
+    ("PAUSE", 480, None), ("SNOOZE", 300, None), ("AWAY", 480, None), ("BREAK", 1800, None), ("BAD POSTURE", 75, "SLOW"),
+    ("BAD POSTURE", 190, "IGNORED"), ("BAD POSTURE", 40, "FIXED"), ("LABEL GOOD 96%", None, None), ("CALIBRATED 94%", None, None),
+    ("START", None, None)]
 assert items[0][0] == tm(50) and items[-1][0] == tm(0)
 assert stats == {"episodes": 3, "ignored": 1, "bad": 305, "avg": 305 / 3, "peak": (10, 3)}
 
 assert log_entries([]) == ([], {"episodes": 0, "ignored": 0, "bad": 0, "avg": None, "peak": None})
-items, _ = log_entries([(tm(0), "bad_start", "Slouching"), (tm(0, 30), "bad_start", "Leaning in"), (tm(1), "stop", "")])
-assert [(label, seconds) for _, label, seconds, _ in items] == [("LEAN IN", 30), ("SLOUCH", 30)]  # a new problem ends the old one
-items, _ = log_entries([(tm(0), "bad_start", "Slouching"), (tm(30), "away", ""), (tm(40), "start", ""), (tm(41), "stop", "")])
+items, _ = log_entries([(tm(0), "bad_start", "Bad posture"), (tm(0, 30), "bad_start", "Bad posture"), (tm(1), "stop", "")])
+assert [(label, seconds) for _, label, seconds, _ in items] == [("BAD POSTURE", 30), ("BAD POSTURE", 30)]  # a new start ends the old one
+items, _ = log_entries([(tm(0), "bad_start", "Bad posture"), (tm(30), "away", ""), (tm(40), "start", ""), (tm(41), "stop", "")])
 assert [label for _, label, _, _ in items] == ["START"]  # a run without a stop row: its open intervals are dropped
-_, stats = log_entries([(tm(0), "bad_start", "Slouching"), (tm(1), "bad_end", "Slouching")])
+_, stats = log_entries([(tm(0), "bad_start", "Bad posture"), (tm(1), "bad_end", "Bad posture")])
 assert stats["episodes"] == 1
-_, stats = log_entries([(datetime(2026, 1, 1, h), "bad_start", "Slouching") if i % 2 == 0 else (datetime(2026, 1, 1, h, 5), "bad_end", "Slouching")
+items, _ = log_entries([(tm(0), "calibrate", ""), (tm(1), "label", "bad")])
+assert [label for _, label, _, _ in items] == ["LABEL BAD", "CALIBRATED"]  # rows without the accuracy
+_, stats = log_entries([(datetime(2026, 1, 1, h), "bad_start", "Bad posture") if i % 2 == 0 else (datetime(2026, 1, 1, h, 5), "bad_end", "Bad posture")
                         for i, h in enumerate((9, 9, 14, 14))])
 assert stats["peak"] == (9, 1)  # two hours with one episode each: the earlier one
 
@@ -239,20 +174,32 @@ assert stats["peak"] == (9, 1)  # two hours with one episode each: the earlier o
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "log.csv"
     path.write_text("timestamp,event,detail\n2025-12-31T23:59:59,stop,\n2026-01-01T09:00:00,start,\nnot a time,start,\n"
-                    "2026-01-01T09:05:00,stop\n2026-01-01T09:06:00,bad_start,Slouching\n")
-    assert [(e, d) for _, e, d in load_today(path, today=datetime(2026, 1, 1).date())] == [("start", ""), ("stop", ""), ("bad_start", "Slouching")]
+                    "2026-01-01T09:05:00,stop\n2026-01-01T09:06:00,bad_start,Bad posture\n")
+    assert [(e, d) for _, e, d in load_today(path, today=datetime(2026, 1, 1).date())] == [("start", ""), ("stop", ""), ("bad_start", "Bad posture")]
     assert load_today(Path(tmp) / "missing.csv") == []  # yesterday, a bad time and a missing file are skipped. A missing detail is empty.
     old_log, old_rows = posture.LOG, list(posture.ROWS)
     posture.LOG = Path(tmp) / "new" / "log.csv"
     posture.ROWS.clear()
-    posture.log("nag", "Slouching")
-    assert posture.LOG.read_text().splitlines()[0] == "timestamp,event,detail" and posture.LOG.read_text().endswith(",nag,Slouching\n")
-    assert [(e, d) for _, e, d in posture.ROWS] == [("nag", "Slouching")]
+    posture.log("nag", "Bad posture")
+    assert posture.LOG.read_text().splitlines()[0] == "timestamp,event,detail" and posture.LOG.read_text().endswith(",nag,Bad posture\n")
+    assert [(e, d) for _, e, d in posture.ROWS] == [("nag", "Bad posture")]
+    # save_samples() and load_samples(): the calibrations add up. Rows from another version or broken rows are skipped.
+    samples = Path(tmp) / "data" / "samples.csv"
+    one = [0.5] * len(posture.NAMES)
+    posture.save_samples([(0, "good", one), (1, "bad", one), (1, "bad", one)], samples)
+    posture.save_samples([(0, "good", one)], samples)
+    with samples.open("a") as f:
+        f.write("2026-01-01T09:00:00,0,good,1,2\n2026-01-01T09:00:00,0,good," + ",".join(["x"] * len(one)) + "\n"
+                "2026-01-01T09:00:00,0,good," + ",".join(["nan"] * len(one)) + "\n2026-01-01T09:00:00,0,maybe," + ",".join(["1"] * len(one)) + "\n")
+    groups, X, y = posture.load_samples(samples)
+    assert samples.read_text().splitlines()[0].startswith("session,step,label,shoulders_x,")
+    assert X == [one] * 4 and y == [False, True, True, False] and groups[1] == groups[2] != groups[0] and groups[3].endswith("/0")
+    assert posture.load_samples(Path(tmp) / "missing.csv") == ([], [], [])
     posture.LOG, posture.ROWS[:] = old_log, old_rows
 
 # buttons: the layout is inside the controls, the buttons do not touch, a click on the middle of a button gives its key
 rects = button_rects()
-assert [r[0] for r in rects] == [b[0] for b in BUTTONS] == list("cpsmnfq")
+assert [r[0] for r in rects] == [b[0] for b in BUTTONS] == list("cgbpsmnfq")
 assert all(y0 >= CAM_H and x1 <= CAM_W + SIDE_W and y1 <= CAM_H + BAR_H for _, _, x0, y0, x1, y1 in rects)
 assert all(a[4] < b[2] for a, b in zip(rects, rects[1:]))
 assert all(button_at((x0 + x1) // 2, (y0 + y1) // 2) == key for key, _, x0, y0, x1, y1 in rects)
@@ -264,6 +211,7 @@ assert button_style("p", "PAUSE", "run", []) == ("PAUSE", "plain") and button_st
 assert button_style("p", "PAUSE", "snooze", [])[0] == "RESUME" and button_style("p", "PAUSE", "calibrate", [])[1] == "disabled"
 assert button_style("s", "SNOOZE", "run", [])[1] == "plain" and button_style("s", "SNOOZE", "snooze", [])[1] == "active"
 assert button_style("s", "SNOOZE", "pause", [])[1] == "disabled" and button_style("c", "CALIBRATE", "calibrate", [])[1] == "active"
+assert button_style("g", "GOOD", "run", [])[1] == "plain" and button_style("b", "BAD", "calibrate", [])[1] == "disabled"  # one recording at a time
 assert button_style("m", "SOUND", "run", ["notifications"])[1] == "on" and button_style("m", "SOUND", "run", ["sound"])[1] == "off"
 assert button_style("n", "NOTIFY", "run", ["sound"])[1] == "on" and button_style("n", "NOTIFY", "run", ["notifications"])[1] == "off"
 
@@ -277,9 +225,9 @@ else:
     video = np.full((CAM_H, CAM_W, 3), 120, np.uint8)
     lm = seen_lm()
     row = [T_OK] * 918 + [T_DRIFT] * 5 + [T_NAG] * 5
-    items, stats = log_entries([(tm(1), "bad_start", "Slouching"), (tm(1, 40), "bad_end", "Slouching")])
-    shown = draw(video.copy(), View("Slouching  42s", RED, lm=lm, level="nag", stats=(0.80, 0.08), problem="Slouching", off=["sound"],
-                                    sitting=1520, row=row, aligned=aligned(row), items=items, today=stats, live=("Slouching", 42),
+    items, stats = log_entries([(tm(1), "bad_start", "Bad posture"), (tm(1, 40), "bad_end", "Bad posture")])
+    shown = draw(video.copy(), View("Bad posture  42s", RED, lm=lm, level="nag", stats=0.8, problem="Bad posture", off=["sound"],
+                                    sitting=1520, row=row, aligned=aligned(row), items=items, today=stats, live=("Bad posture", 42),
                                     clock="2026-01-01 10:00:00"))
     assert shown.shape == (CAM_H + BAR_H, CAM_W + SIDE_W, 3)
     # the frame of the picture: red and thick after a nag, and only inside the picture
@@ -326,7 +274,7 @@ else:
     assert posture.panels(base) is posture.panels(View("OK", GREEN, row=row, sitting=100.4, lm=lm, mirror=True, hint="x", clock="t"))
     assert posture.panels(View("OK", GREEN, row=row, sitting=161)) is not posture.panels(base)
     assert not np.array_equal(draw(video.copy(), View("OK", GREEN))[CAM_H:], draw(video.copy(), View("AWAY", GREEN))[CAM_H:])
-    assert not np.array_equal(draw(video.copy(), View("OK", GREEN, stats=(1.0, 0.0)))[CAM_H:], draw(video.copy(), View("OK", GREEN, stats=(0.7, 0.0)))[CAM_H:])
+    assert not np.array_equal(draw(video.copy(), View("OK", GREEN, stats=0.1))[CAM_H:], draw(video.copy(), View("OK", GREEN, stats=0.9))[CAM_H:])
     first = draw(video.copy(), base)
     first[:] = 0  # the caller may do anything with the image
     assert draw(video.copy(), base)[CAM_H:].any()

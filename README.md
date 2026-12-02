@@ -4,7 +4,7 @@
 
 <h1 align="center">posture-check</h1>
 
-posture-check watches your posture with a webcam. It shows a desktop notification when you slouch or lean toward the screen. It also reminds you to take a break.
+posture-check watches your posture with a webcam. It shows a desktop notification when your posture is bad. It also reminds you to take a break.
 
 The app runs on your computer. It does not save images. It does not send data over the network.
 
@@ -20,10 +20,9 @@ Tested on Fedora with GNOME on Wayland.
 ## Start
 
 1. Run `uv run posture.py`. The first run downloads the dependencies.
-2. Sit straight when the window shows the countdown.
-3. Stay still for 3 more seconds.
+2. Do the calibration. The window asks for four postures, one after the other: good, bad, good, bad. For a bad posture, take a bad posture that you often take. Each posture has a countdown of 5 seconds. Then the app records it for 10 seconds. Hold the posture until the bar is full.
 
-The app saves the result in `~/.config/posture-check/profile.json`. Later runs use this file.
+The app adds the recordings to `~/.local/share/posture-check/samples.csv` and trains a model on them. Later runs train the model again from this file.
 
 Put the camera in front of you or up to about 45 degrees to the side. To use another camera, run `uv run posture.py --camera 1`.
 
@@ -40,7 +39,7 @@ The window is 960 by 640 pixels. You can resize it. The design follows [posture-
 +---------------------------------+
 ```
 
-**A, the camera.** The picture is a mirror image. It shows a line for your shoulders and one dot for your head. A dashed line joins them. This is what the app measures.
+**A, the camera.** The picture is a mirror image. It shows a line for your shoulders and one dot for your head. A dashed line joins them. The app must see these points.
 
 - A frame, the line and the dot share one color. Green means OK. Yellow means a problem started and no nag has fired yet. Red means the app sent a nag. A thick red frame means a nag is active.
 - The app ignores a frame when it cannot see the nose or a shoulder well. The picture then names the point it cannot see.
@@ -55,7 +54,7 @@ The window is 960 by 640 pixels. You can resize it. The design follows [posture-
 | SLOW | You sat straight, but later. No second nag came. |
 | IGNORED | A second nag came before you sat straight. |
 
-**C, the controls.** The left side shows the state. Each number has a bar. The red zone is a problem. The yellow zone is the band where a state that already started stays. The green zone is OK. The thin line is your baseline. The white mark is the live value. The buttons work like the keys below. A green border means a toggle is on. A line through the name means it is off. The timeline shows the last 30 minutes. Green is OK. Yellow is a problem before the nag. Red is a problem after the nag. Grey is away or paused. A tick marks every 10 minutes. "aligned" is the share of OK time. Away and paused time do not count.
+**C, the controls.** The left side shows the state. The bar shows the chance of bad posture, from 0 to 1. The red zone is a problem. The yellow zone is the band where a state that already started stays. The green zone is OK. The white mark is the live value. The buttons work like the keys below. A green border means a toggle is on. A line through the name means it is off. The timeline shows the last 30 minutes. Green is OK. Yellow is a problem before the nag. Red is a problem after the nag. Grey is away or paused. A tick marks every 10 minutes. "aligned" is the share of OK time. Away and paused time do not count.
 
 ## Keys
 
@@ -63,7 +62,9 @@ Click a button, or click the window and press a key.
 
 | Key | Action |
 |-----|--------|
-| `c` | Calibrate again. Do this after you move the camera or the chair. |
+| `c` | Calibrate again: record the four postures again. The new recordings add to the old ones. After you move the camera, delete `samples.csv` first. |
+| `g` | Record the posture that you have now as good, for 10 seconds. Use it when the app calls a good posture bad. |
+| `b` | Record the posture that you have now as bad, for 10 seconds. Use it when the app does not see a bad posture. |
 | `p` | Pause or resume. |
 | `s` | Snooze for 5 minutes. The app starts again by itself. Press `s` or `p` again to start earlier. |
 | `m` | Mute or unmute the sounds. The notifications stay on. |
@@ -71,20 +72,29 @@ Click a button, or click the window and press a key.
 | `f` | Flip the picture. |
 | `q` | Quit. |
 
+After `g` or `b`, the app adds the recording to `samples.csv` and trains the model again. You can keep working while it records. Hold the posture until the bar is full. To use `g` and `b` while you work in another window, add the shortcuts in [Desktop integration](#desktop-integration).
+
 ## How it works
 
-The app compares your head with the profile. It uses two numbers:
+The app has no fixed rules for bad posture. It learns your good and bad postures from the calibration.
 
-- **Head height**: the distance from the head to the shoulders. This number gets smaller when you slouch.
-- **Lean in**: how far the head moves toward the screen.
+MediaPipe finds 33 points of your body in each frame. The app turns them into 109 numbers:
+
+- Where your shoulders are in the frame, and how wide they are. This tells how close you are to the camera.
+- 17 points: the face, the shoulders, the elbows and the hips. For each point, the app uses its position relative to the shoulders, how sure MediaPipe is about it, and its 3D position in metres. The app does not use the hands, because they move when you type. It does not use the legs, because the desk hides them.
+- Four numbers for the head in a frame that is fixed to your trunk: forward, sideways, up, and the angle between neck and trunk. These numbers do not change when the camera turns. The idea comes from [slouch_tracker](https://github.com/SSS135/slouch_tracker).
+
+A logistic regression model turns the numbers into a chance of bad posture. It learns from all the recorded samples. Good and bad samples have the same weight, also when there are more of one kind.
+
+After a calibration, the log shows how good the model is, for example "CALIBRATED 95%". To get this number, the app trains the model again without one posture of one recording. Then it tests the model on that posture. After `g` or `b`, the log shows the same number, for example "LABEL GOOD 96%". A low number means that the model cannot tell your postures apart. Record more postures with `g` and `b`, or calibrate again with clearer bad postures.
 
 The app ignores a frame when it cannot see the nose or a shoulder well. After 10 seconds without a person, the state is **away**.
 
-When a number passes its limit, the app starts a timer. After 20 seconds, you get a notification. The notification names the problem and gives one tip. The app repeats it every 2 minutes until you sit straight.
+The app uses the median of the last five chances. When it is above `BAD`, the app starts a timer. After 20 seconds, you get a notification with one tip. The app repeats it every 2 minutes until you sit straight.
 
-A problem ends only when its number is well back inside the limit. Head height must rise above `SLOUCH_EXIT`. The lean must fall below `LEAN_EXIT`. This stops the state from flickering when your posture is close to a limit.
+Bad posture ends only when the chance falls below `BAD_EXIT`. This stops the state from flickering when your posture is close to the limit.
 
-The limits and times are constants at the top of `posture.py`. The main ones are `SLOUCH`, `LEAN`, `GRACE`, `REPEAT`, `DOWN_DELAY` and `UP_DELAY`. The bars in the window show the live numbers and the limits.
+`BAD`, `BAD_EXIT` and the list of points are constants at the top of `detect.py`. The times are constants at the top of `posture.py`. The main ones are `GRACE`, `REPEAT`, `DOWN_DELAY` and `UP_DELAY`. To change the postures of the calibration, edit `STEPS` in `posture.py`.
 
 ## Breaks
 
@@ -108,10 +118,12 @@ Press `m` to mute the sounds. To change a sound, edit `sounds/synth.py`. Then ru
 
 The app writes events to `~/.local/share/posture-check/log.csv`. The columns are `timestamp`, `event` and `detail`.
 
-The events are `start`, `stop`, `calibrate`, `pause`, `snooze`, `resume`, `away`, `back`, `bad_start`, `bad_end`, `nag` and `break`.
+The events are `start`, `stop`, `calibrate`, `label`, `pause`, `snooze`, `resume`, `away`, `back`, `bad_start`, `bad_end`, `nag` and `break`.
 
 - A `bad_start` row appears when bad posture begins. To ignore short dips, keep only the `bad_start` and `bad_end` pairs that last 20 seconds or more.
 - A `nag` row appears when a nag is due, also when the notifications are off. The detail is the problem.
+- A `calibrate` row appears after each calibration. The detail is the share of samples that the model got right without seeing them.
+- A `label` row appears after each `g` or `b`. The detail is `good` or `bad` and the same share.
 - A `break` row appears with each break notification. The detail is the number of seconds you sat.
 - A `snooze` row works like a `pause` row. It ends at the next `resume` row.
 
@@ -123,7 +135,7 @@ The app shows a start error or a lost camera as a notification, because the menu
 
 ## Test
 
-Run `python3 tests/test_posture.py`. The test needs no install.
+Run `python3 tests/test_detect.py` and `python3 tests/test_posture.py`. `test_detect.py` needs numpy. To also check the drawing, run the tests with `uv run --with mediapipe`.
 
 ## Desktop integration
 
@@ -146,6 +158,16 @@ Replace `<UV>` with the full path of `uv` (run `which uv`). Replace `<REPO>` wit
 
 Then run `update-desktop-database ~/.local/share/applications`. If "Posture Check" does not show in the menu, log out and in again.
 
+### Shortcuts for good and bad
+
+The keys `g` and `b` work only when the window has the focus. To record a posture while you work in another window, add two keyboard shortcuts:
+
+1. Open Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts.
+2. Add a shortcut with the command `pkill -USR1 -x posture-check`, for example on Ctrl+Super+G. It works like `g`.
+3. Add a shortcut with the command `pkill -USR2 -x posture-check`, for example on Ctrl+Super+B. It works like `b`.
+
+The app names its process `posture-check`. The command finds the app by this exact name, so it does not reach other programs.
+
 ## Versions
 
 Run `uv run posture.py --version` to see the version. [CHANGELOG.md](CHANGELOG.md) lists the changes of each version.
@@ -162,4 +184,4 @@ MIT. See [LICENSE](LICENSE). The model file keeps its own license (Apache 2.0).
 
 The pose model is `pose_landmarker_lite` from [MediaPipe](https://github.com/google-ai-edge/mediapipe) by Google (Apache 2.0).
 
-Several ideas come from other posture projects. No code is copied. The projects are [PosturePilot](https://github.com/reeyabansal/PosturePilot) (hysteresis, break reminders, snooze), [posture-check by enkr1](https://github.com/enkr1/posture-check) (visibility check) and [AI-Posture-Monitor](https://github.com/TheCodingFarm/AI-Posture-Monitor) (camera choice).
+Several ideas come from other posture projects. No code is copied. The projects are [PosturePilot](https://github.com/reeyabansal/PosturePilot) (hysteresis, break reminders, snooze), [posture-check by enkr1](https://github.com/enkr1/posture-check) (visibility check), [slouch_tracker](https://github.com/SSS135/slouch_tracker) (a model trained on your own postures, the head in a frame fixed to the trunk) and [AI-Posture-Monitor](https://github.com/TheCodingFarm/AI-Posture-Monitor) (camera choice).
