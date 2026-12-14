@@ -352,10 +352,11 @@ def fit():
 
 
 def notify(title, body):
-    """A desktop notification. The synchronous hint makes a new one replace the old one, so nags do not pile up."""
+    """A desktop notification. Transient: it leaves no entry in the list, so nags do not pile up.
+    notify-send waits until the banner closes: GNOME closes the notifications of a launcher app as soon as the sender quits."""
     if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "-a", "posture-check", "-i", str(ICON),
-                        "-h", "string:x-canonical-private-synchronous:posture-check", title, body], check=False)
+        subprocess.Popen(["notify-send", "--wait", "--transient", "-a", "posture-check", "-i", str(ICON),
+                          "-h", "string:x-canonical-private-synchronous:posture-check", title, body])  # does not wait: the app keeps running
 
 
 def die(message):

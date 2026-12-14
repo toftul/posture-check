@@ -47,6 +47,10 @@ For each change, add a line under `[Unreleased]`. To make a release, rename that
 - The limits `SLOUCH`, `SLOUCH_EXIT`, `LEAN` and `LEAN_EXIT`. `BAD` and `BAD_EXIT` are the limits for the chance of bad posture.
 - `~/.config/posture-check/profile.json`. The app does not read it any more. You can delete it.
 
+### Fixed
+
+- Notifications show again on GNOME. GNOME linked them to the menu launcher and closed them at once, because `notify-send` quit right after it sent them. Now `notify-send` waits until the banner closes. The notifications do not stay in the notification list any more.
+
 ## [0.4.0] - 2026-11-25
 
 ### Added
