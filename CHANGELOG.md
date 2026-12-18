@@ -41,6 +41,7 @@ For each change, add a line under `[Unreleased]`. To make a release, rename that
 - The calibration takes 1 minute. Before, it took 8 seconds.
 - The badge says RECORDING during a calibration. Before, it said CALIBRATING.
 - The time you sat is on the line above the timeline. Before, it was next to the buttons.
+- The posture tip is "Sit up straight." Before, it also said "with your ears over your shoulders".
 
 ### Removed
 

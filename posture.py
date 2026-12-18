@@ -55,7 +55,7 @@ SOUNDS = {"down": "winding_down.wav", "up": "ratchet_up.wav", "nag": "four_click
 # a recording: (what the window asks for, how it counts, seconds to take the posture) for each step, in order
 STEPS = (("Good posture", "good", COUNTDOWN), ("Bad posture", "bad", COUNTDOWN)) * 2  # the calibration
 LABEL_NOW = {"g": (("Recording good", "good", 0),), "b": (("Recording bad", "bad", 0),)}  # keys g and b: you already hold it
-TIP = "Sit up straight, with your ears over your shoulders."
+TIP = "Sit up straight."
 WIN = "posture-check"
 CAM_W, CAM_H, SIDE_W, BAR_H = 640, 480, 320, 160  # the window: the camera and the log side by side, the controls below both
 FIXED_IN = 30    # an episode that ends this many seconds after its first nag counts as FIXED
